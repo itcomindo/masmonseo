@@ -1,0 +1,351 @@
+<?php
+
+/**
+ * Plugin Name: Masmonseo Content Generator
+ * Description: Plugin otomatisasi konten massal dengan UI Modern, Spintax, dan ACF Support.
+ * Version: 2.0.0
+ * Author: Masmonseo Engineer
+ */
+
+defined('ABSPATH') || exit;
+
+class MasMonSeo_Generator
+{
+
+    public function __construct()
+    {
+        // Init Hooks
+        add_action('admin_menu', [$this, 'register_menu_page']);
+        add_action('admin_enqueue_scripts', [$this, 'enqueue_assets']);
+        add_action('wp_ajax_masmonseo_get_terms', [$this, 'ajax_get_terms']);
+    }
+
+    /**
+     * 1. Register Menu
+     */
+    public function register_menu_page()
+    {
+        add_menu_page(
+            'Masmonseo Gen',
+            'Masmonseo Gen',
+            'manage_options',
+            'masmonseo-generator',
+            [$this, 'render_admin_page'],
+            'dashicons-performance',
+            6
+        );
+    }
+
+    /**
+     * 2. Enqueue Assets (CSS & JS Terpisah)
+     */
+    public function enqueue_assets($hook)
+    {
+        if ($hook !== 'toplevel_page_masmonseo-generator') {
+            return;
+        }
+
+        // Load WP Media Uploader
+        wp_enqueue_media();
+
+        // Load Custom CSS
+        wp_enqueue_style(
+            'masmonseo-style',
+            plugin_dir_url(__FILE__) . 'assets/css/style.css',
+            [],
+            '1.0.0'
+        );
+
+        // Load Custom JS
+        wp_enqueue_script(
+            'masmonseo-script',
+            plugin_dir_url(__FILE__) . 'assets/js/script.js',
+            ['jquery'],
+            '1.0.0',
+            true
+        );
+    }
+
+    /**
+     * 3. AJAX Handler: Get Categories & Tags Support
+     */
+    public function ajax_get_terms()
+    {
+        // Security Check could be added here
+        $post_type = sanitize_text_field($_POST['post_type']);
+
+        // Get Taxonomies
+        $taxonomies = get_object_taxonomies($post_type, 'objects');
+        $html = '';
+        $has_terms = false;
+        $supports_tags = false;
+
+        if (!empty($taxonomies)) {
+            foreach ($taxonomies as $tax) {
+                // Hierarchical (Categories)
+                if ($tax->hierarchical) {
+                    $terms = get_terms(['taxonomy' => $tax->name, 'hide_empty' => false]);
+                    if (!empty($terms) && !is_wp_error($terms)) {
+                        $has_terms = true;
+                        $html .= '<div class="taxonomy-group">';
+                        $html .= '<h4>' . esc_html($tax->label) . '</h4>';
+                        $html .= '<div class="checkbox-grid">';
+                        foreach ($terms as $term) {
+                            $html .= '<label><input type="checkbox" name="masmon_categories[' . $tax->name . '][]" value="' . $term->term_id . '"> ' . esc_html($term->name) . '</label>';
+                        }
+                        $html .= '</div></div>';
+                    }
+                }
+                // Non-Hierarchical (Tags) check
+                else {
+                    $supports_tags = true;
+                }
+            }
+        }
+
+        wp_send_json_success([
+            'html' => $html,
+            'has_terms' => $has_terms,
+            'supports_tags' => $supports_tags
+        ]);
+    }
+
+    /**
+     * 4. Logic Generator (Processing)
+     */
+    private function handle_post_request()
+    {
+        if (!isset($_POST['masmonseo_action']) || !wp_verify_nonce($_POST['_wpnonce'], 'masmonseo_generate')) {
+            return;
+        }
+
+        set_time_limit(0);
+
+        $post_type      = sanitize_text_field($_POST['masmon_post_type']);
+        $target_loop    = trim($_POST['masmon_target_loop']);
+        $title_template = sanitize_text_field($_POST['masmon_title']);
+        $content_template = $_POST['masmon_content']; // Allow HTML/Shortcodes
+        $acf_map        = trim($_POST['masmon_acf_map']);
+        $image_ids_str  = sanitize_text_field($_POST['masmon_featured_images']);
+        $create_tags    = isset($_POST['masmon_create_tags']);
+        $categories     = isset($_POST['masmon_categories']) ? $_POST['masmon_categories'] : [];
+        $image_ids      = !empty($image_ids_str) ? explode(',', $image_ids_str) : [];
+
+        $rows = explode("\n", $target_loop);
+        $count = 0;
+
+        foreach ($rows as $row) {
+            $row = trim($row);
+            if (empty($row)) continue;
+
+            // Mapping Data
+            $cols = explode('|', $row);
+            $data = [
+                '[kota]'     => isset($cols[0]) ? trim($cols[0]) : '',
+                '[provinsi]' => isset($cols[1]) ? trim($cols[1]) : '',
+                '[alamat]'   => isset($cols[2]) ? trim($cols[2]) : '',
+                '[kodepos]'  => isset($cols[3]) ? trim($cols[3]) : '',
+            ];
+
+            // Processing Content
+            $final_title = $this->process_content($title_template, $data);
+            $final_content = $this->process_content($content_template, $data);
+
+            // Insert Post
+            $post_data = [
+                'post_title'    => $final_title,
+                'post_content'  => $final_content,
+                'post_status'   => 'publish',
+                'post_type'     => $post_type,
+            ];
+
+            $post_id = wp_insert_post($post_data);
+
+            if ($post_id) {
+                $count++;
+
+                // Assign Categories
+                if (!empty($categories)) {
+                    foreach ($categories as $tax => $term_ids) {
+                        $term_ids = array_map('intval', $term_ids);
+                        wp_set_object_terms($post_id, $term_ids, $tax);
+                    }
+                }
+
+                // ACF / Meta Handling
+                if (!empty($acf_map)) {
+                    $acf_rows = explode("\n", $acf_map);
+                    foreach ($acf_rows as $acf_row) {
+                        $parts = explode('=', $acf_row, 2);
+                        if (count($parts) == 2) {
+                            $key = trim($parts[0]);
+                            $val_template = trim($parts[1]);
+                            $final_val = $this->process_content($val_template, $data);
+
+                            if (function_exists('update_field')) {
+                                update_field($key, $final_val, $post_id);
+                            } else {
+                                update_post_meta($post_id, $key, $final_val);
+                            }
+                        }
+                    }
+                }
+
+                // Featured Image
+                if (!empty($image_ids)) {
+                    $random_img_id = $image_ids[array_rand($image_ids)];
+                    set_post_thumbnail($post_id, $random_img_id);
+                }
+
+                // Auto Tags
+                if ($create_tags) {
+                    $this->generate_random_tags($post_id, $post_type);
+                }
+            }
+        }
+
+        echo '<div class="notice notice-success is-dismissible"><p><strong>Sukses!</strong> ' . $count . ' artikel berhasil digenerate.</p></div>';
+    }
+
+    private function generate_random_tags($post_id, $post_type)
+    {
+        $tags = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $tags[] = 'Tag ' . rand(100, 999);
+        }
+        $taxonomies = get_object_taxonomies($post_type, 'names');
+        $tag_tax = in_array('post_tag', $taxonomies) ? 'post_tag' : (in_array('portfolio_tag', $taxonomies) ? 'portfolio_tag' : '');
+
+        if ($tag_tax) {
+            wp_set_post_terms($post_id, $tags, $tag_tax);
+        }
+    }
+
+    private function process_content($text, $data)
+    {
+        foreach ($data as $key => $val) {
+            $text = str_replace($key, $val, $text);
+        }
+        // Recursive Spintax
+        while (preg_match('/\{([^{}]*)\}/', $text)) {
+            $text = preg_replace_callback('/\{([^{}]*)\}/', function ($m) {
+                $options = explode('|', $m[1]);
+                return $options[array_rand($options)];
+            }, $text);
+        }
+        return $text;
+    }
+
+    /**
+     * 5. Render Admin Page (HTML View)
+     */
+    public function render_admin_page()
+    {
+        $this->handle_post_request();
+        $post_types = get_post_types(['public' => true], 'objects');
+?>
+        <div class="wrap masmon-wrap">
+            <h1 class="wp-heading-inline">Masmonseo Content Generator</h1>
+            <hr class="wp-header-end">
+
+            <form method="post" action="">
+                <?php wp_nonce_field('masmonseo_generate', '_wpnonce'); ?>
+                <input type="hidden" name="masmonseo_action" value="1">
+
+                <div class="masmon-grid">
+                    <!-- Kolom Kiri: Konfigurasi Utama -->
+                    <div class="masmon-col-main">
+
+                        <div class="masmon-card">
+                            <h2 class="masmon-card-title">1. Konfigurasi Post</h2>
+
+                            <div class="form-group">
+                                <label for="masmon_post_type">Pilih Post Type</label>
+                                <select name="masmon_post_type" id="masmon_post_type" class="widefat">
+                                    <?php foreach ($post_types as $pt): ?>
+                                        <option value="<?php echo esc_attr($pt->name); ?>" <?php selected($pt->name, 'post'); ?>><?php echo esc_html($pt->label); ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+
+                            <div id="category-container" class="form-group hidden">
+                                <label>Pilih Kategori</label>
+                                <div id="category-list" class="masmon-box-scroll">
+                                    <!-- AJAX Loaded Here -->
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="masmon-card">
+                            <h2 class="masmon-card-title">2. Konten Artikel</h2>
+
+                            <div class="form-group">
+                                <label for="masmon_title">Judul Post (Spintax Support)</label>
+                                <input type="text" name="masmon_title" id="masmon_title" class="widefat" placeholder="{Jasa|Layanan} Website di [kota]" required>
+                            </div>
+
+                            <div class="form-group">
+                                <label>Isi Artikel</label>
+                                <?php
+                                wp_editor('', 'masmon_content', [
+                                    'textarea_name' => 'masmon_content',
+                                    'media_buttons' => true,
+                                    'textarea_rows' => 15,
+                                    'editor_class'  => 'widefat'
+                                ]);
+                                ?>
+                            </div>
+                        </div>
+
+                    </div>
+
+                    <!-- Kolom Kanan: Data & Settings -->
+                    <div class="masmon-col-sidebar">
+
+                        <div class="masmon-card highlight-card">
+                            <h2 class="masmon-card-title">3. Data Source</h2>
+
+                            <div class="form-group">
+                                <label for="masmon_target_loop">Target Loop Data</label>
+                                <p class="description">Format: [kota]|[provinsi]|[alamat]|[kodepos]</p>
+                                <textarea name="masmon_target_loop" id="masmon_target_loop" class="widefat code-input" rows="8" placeholder="Bandung|Jawa Barat|Jl ABC|40000" required></textarea>
+                            </div>
+
+                            <div class="form-group">
+                                <label for="masmon_acf_map">ACF Field Mapping</label>
+                                <p class="description">Format: acf_key=[variable]</p>
+                                <textarea name="masmon_acf_map" id="masmon_acf_map" class="widefat code-input" rows="5" placeholder="lokasi_kota=[kota]"></textarea>
+                            </div>
+                        </div>
+
+                        <div class="masmon-card">
+                            <h2 class="masmon-card-title">4. Media & Tags</h2>
+
+                            <div class="form-group">
+                                <label>Featured Image (Random)</label>
+                                <div id="image-preview-container" class="image-grid"></div>
+                                <button id="select-images-btn" class="button button-secondary">Pilih Gambar</button>
+                                <input type="hidden" name="masmon_featured_images" id="masmon_featured_images">
+                            </div>
+
+                            <div id="tag-container" class="form-group hidden border-top">
+                                <label for="masmon_create_tags" class="checkbox-label">
+                                    <input type="checkbox" name="masmon_create_tags" id="masmon_create_tags" value="1">
+                                    Auto Generate Tags (Random)
+                                </label>
+                            </div>
+                        </div>
+
+                        <div class="masmon-card action-card">
+                            <button type="submit" id="btn-start" class="button button-primary button-large full-width" disabled>Start Generate Posts</button>
+                        </div>
+
+                    </div>
+                </div>
+            </form>
+        </div>
+<?php
+    }
+}
+
+new MasMonSeo_Generator();

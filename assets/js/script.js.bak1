@@ -1,0 +1,81 @@
+jQuery(document).ready(function ($) {
+
+    // 1. Logic Post Type Change & Auto Load
+    var postTypeSelect = $('#masmon_post_type');
+    var catContainer = $('#category-container');
+    var catList = $('#category-list');
+    var tagContainer = $('#tag-container');
+
+    postTypeSelect.on('change', function () {
+        var pt = $(this).val();
+
+        catList.html('<p class="description">Loading categories...</p>');
+
+        $.post(ajaxurl, {
+            action: 'masmonseo_get_terms',
+            post_type: pt
+        }, function (response) {
+            if (response.success) {
+                // Tampilkan Kategori
+                if (response.data.has_terms) {
+                    catList.html(response.data.html);
+                    catContainer.removeClass('hidden');
+                } else {
+                    catList.html('<p class="description">Tidak ada kategori yang terasosiasi.</p>');
+                    catContainer.show();
+                }
+
+                // Tampilkan Opsi Auto Tags
+                if (response.data.supports_tags) {
+                    tagContainer.removeClass('hidden');
+                } else {
+                    tagContainer.addClass('hidden');
+                }
+            }
+        });
+    });
+
+    // 2. TRIGGER CHANGE ON PAGE LOAD (Supaya Default 'Post' langsung loading ajax)
+    postTypeSelect.trigger('change');
+
+    // 3. Media Uploader Logic
+    var frame;
+    $('#select-images-btn').on('click', function (e) {
+        e.preventDefault();
+        if (frame) { frame.open(); return; }
+        frame = wp.media({
+            title: 'Pilih Gambar (Bisa Banyak)',
+            button: { text: 'Gunakan Gambar Ini' },
+            multiple: true
+        });
+        frame.on('select', function () {
+            var attachment_ids = [];
+            var html = '';
+            var selection = frame.state().get('selection');
+            selection.map(function (attachment) {
+                attachment = attachment.toJSON();
+                attachment_ids.push(attachment.id);
+                html += '<img src="' + attachment.url + '" title="' + attachment.title + '" />';
+            });
+            $('#masmon_featured_images').val(attachment_ids.join(','));
+            $('#image-preview-container').html(html);
+        });
+        frame.open();
+    });
+
+    // 4. Form Validation (Enable/Disable Start Button)
+    function checkRequired() {
+        var pt = $('#masmon_post_type').val();
+        var loop = $('#masmon_target_loop').val();
+        var title = $('#masmon_title').val();
+
+        if (pt && loop && title) {
+            $('#btn-start').prop('disabled', false);
+        } else {
+            $('#btn-start').prop('disabled', true);
+        }
+    }
+
+    // Monitor perubahan input
+    $('input, textarea, select').on('input change', checkRequired);
+});
